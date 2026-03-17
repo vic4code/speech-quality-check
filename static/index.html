@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Compliance Monitor</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+
+  <div class="header">
+    <h1>Real-Time Marketing Compliance Monitor</h1>
+    <div class="header-controls">
+      <div class="status-indicator">
+        <span class="status-dot" id="globalStatusDot"></span>
+        <span id="globalStatusText">Idle</span>
+      </div>
+      <button class="btn btn-primary" id="btnStart">Start Monitoring</button>
+      <button class="btn btn-danger hidden" id="btnStop">Stop</button>
+    </div>
+  </div>
+
+  <div class="mode-selector">
+    <button class="mode-btn active" data-mode="stt">Mode A — Realtime STT</button>
+    <button class="mode-btn" data-mode="speech">Mode B — Speech Model</button>
+    <button class="mode-btn" data-mode="compare">Compare (Side-by-Side)</button>
+  </div>
+
+  <div class="main">
+    <!-- Single mode -->
+    <div class="panel" id="panelSingle">
+      <div class="panel-header">
+        <span id="panelSingleTitle">Mode A — Realtime STT</span>
+        <span class="status-indicator">
+          <span class="status-dot" id="singleStatusDot"></span>
+          <span id="singleStatusText">Idle</span>
+        </span>
+      </div>
+      <div class="panel-body" id="singleBody">
+        <div class="log" id="singleLog"></div>
+        <div class="empty-state" id="singleEmpty">
+          <div class="icon">&#127908;</div>
+          <div>Select a mode and click Start Monitoring</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compare mode -->
+    <div class="panel hidden" id="panelSTT">
+      <div class="panel-header">
+        <span>Mode A — Realtime STT</span>
+        <span class="status-indicator">
+          <span class="status-dot" id="sttStatusDot"></span>
+          <span id="sttStatusText">Idle</span>
+        </span>
+      </div>
+      <div class="panel-body" id="sttBody">
+        <div class="log" id="sttLog"></div>
+      </div>
+    </div>
+    <div class="panel hidden" id="panelSpeech">
+      <div class="panel-header">
+        <span>Mode B — Speech Model</span>
+        <span class="status-indicator">
+          <span class="status-dot" id="speechStatusDot"></span>
+          <span id="speechStatusText">Idle</span>
+        </span>
+      </div>
+      <div class="panel-body" id="speechBody">
+        <div class="log" id="speechLog"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/monitor.js"></script>
+  <script src="/js/compare.js"></script>
+  <script>
+    const MAX_ENTRIES = 50;
+
+    let currentMode = "stt";
+    let session = null;
+    let compareCtrl = null;
+    let streamingEl = null;
+    let sttStreamingEl = null;
+    let speechStreamingEl = null;
+
+    const $ = (id) => document.getElementById(id);
+    const btnStart = $("btnStart");
+    const btnStop = $("btnStop");
+    const globalDot = $("globalStatusDot");
+    const globalText = $("globalStatusText");
+    const panelSingle = $("panelSingle");
+    const singleTitle = $("panelSingleTitle");
+    const singleDot = $("singleStatusDot");
+    const singleText = $("singleStatusText");
+    const singleBody = $("singleBody");
+    const singleLog = $("singleLog");
+    const singleEmpty = $("singleEmpty");
+    const panelSTT = $("panelSTT");
+    const panelSpeech = $("panelSpeech");
+
+    // ─── Mode selector ──────────────────────────────────────
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (session?.running || compareCtrl?.running) return;
+        document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+        updateLayout();
+      });
+    });
+
+    function updateLayout() {
+      if (currentMode === "compare") {
+        panelSingle.classList.add("hidden");
+        panelSTT.classList.remove("hidden");
+        panelSpeech.classList.remove("hidden");
+      } else {
+        panelSingle.classList.remove("hidden");
+        panelSTT.classList.add("hidden");
+        panelSpeech.classList.add("hidden");
+        singleTitle.textContent =
+          currentMode === "stt" ? "Mode A — Realtime STT" : "Mode B — Speech Model";
+      }
+    }
+
+    // ─── Helpers ────────────────────────────────────────────
+    function now() {
+      return new Date().toLocaleTimeString("en-US", { hour12: false });
+    }
+
+    function setStatus(dotEl, textEl, state) {
+      dotEl.className = "status-dot " + state;
+      textEl.textContent = state.charAt(0).toUpperCase() + state.slice(1);
+    }
+
+    function autoScroll(el) {
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      const d = document.createElement("div");
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    function trimLog(log) {
+      while (log.children.length > MAX_ENTRIES) {
+        log.removeChild(log.firstChild);
+      }
+    }
+
+    // ─── Create a single log-entry card ─────────────────────
+    function createEntry(log) {
+      const div = document.createElement("div");
+      div.className = "log-entry streaming";
+      div.innerHTML = `
+        <div class="entry-row">
+          <div class="entry-content">
+            <span class="entry-time">${now()}</span>
+            <span class="entry-text"></span>
+          </div>
+          <div class="entry-tags"></div>
+        </div>
+        <div class="entry-details"></div>
+      `;
+      log.appendChild(div);
+      return div;
+    }
+
+    // ─── Build callbacks ────────────────────────────────────
+    function makeCallbacks(log, scrollTarget, dotEl, textEl, getStreamingEl, setStreamingEl) {
+      let lastEntry = null;
+
+      return {
+        onStatus(msg) {
+          setStatus(dotEl, textEl, msg.state);
+          setStatus(globalDot, globalText, msg.state);
+        },
+
+        onDelta(msg) {
+          let el = getStreamingEl();
+          if (!el) {
+            el = createEntry(log);
+            setStreamingEl(el);
+          }
+          el.querySelector(".entry-text").textContent += msg.text;
+          autoScroll(scrollTarget);
+        },
+
+        onCompleted(msg) {
+          let el = getStreamingEl();
+          if (el) {
+            el.classList.remove("streaming");
+            el.classList.add("completed");
+            el.querySelector(".entry-text").textContent = msg.text;
+            setStreamingEl(null);
+          } else {
+            el = createEntry(log);
+            el.classList.remove("streaming");
+            el.classList.add("completed");
+            el.querySelector(".entry-text").textContent = msg.text;
+          }
+          // Show checking spinner in tags
+          el.querySelector(".entry-tags").innerHTML = '<span class="tag-checking">&#9697;</span>';
+          lastEntry = el;
+          trimLog(log);
+          autoScroll(scrollTarget);
+        },
+
+        onKeywordHint(msg) {
+          if (!lastEntry) return;
+          const tags = lastEntry.querySelector(".entry-tags");
+          for (const kw of msg.keywords) {
+            const s = document.createElement("span");
+            s.className = "tag tag-keyword";
+            s.textContent = kw;
+            tags.insertBefore(s, tags.firstChild);
+          }
+          autoScroll(scrollTarget);
+        },
+
+        onClear(msg) {
+          if (!lastEntry) return;
+          const tags = lastEntry.querySelector(".entry-tags");
+          const ck = tags.querySelector(".tag-checking");
+          if (ck) ck.remove();
+          const s = document.createElement("span");
+          s.className = "tag tag-clean";
+          s.textContent = "✓";
+          tags.appendChild(s);
+          autoScroll(scrollTarget);
+        },
+
+        onAlert(msg) {
+          if (!lastEntry) return;
+          const tags = lastEntry.querySelector(".entry-tags");
+          const ck = tags.querySelector(".tag-checking");
+          if (ck) ck.remove();
+
+          for (const v of msg.violations) {
+            const s = document.createElement("span");
+            s.className = `tag tag-violation sev-${v.severity}`;
+            s.textContent = `${v.severity} ${v.category}`;
+            tags.appendChild(s);
+          }
+
+          const details = lastEntry.querySelector(".entry-details");
+          for (const v of msg.violations) {
+            const d = document.createElement("div");
+            d.className = "violation-line";
+            d.innerHTML = `<span class="vio-quote">"${escapeHtml(v.quote)}"</span> — ${escapeHtml(v.reason)}`;
+            details.appendChild(d);
+          }
+          details.classList.add("visible");
+          lastEntry.classList.add("has-violation");
+          autoScroll(scrollTarget);
+        },
+
+        onError(code, message) {
+          console.error(`[${code}] ${message}`);
+          const el = createEntry(log);
+          el.classList.remove("streaming");
+          el.classList.add("error-entry");
+          el.querySelector(".entry-text").textContent = `${code}: ${message}`;
+          el.querySelector(".entry-tags").innerHTML = '<span class="tag tag-error">ERROR</span>';
+          trimLog(log);
+          autoScroll(scrollTarget);
+        },
+      };
+    }
+
+    // ─── Start / Stop ───────────────────────────────────────
+    btnStart.addEventListener("click", async () => {
+      btnStart.classList.add("hidden");
+      btnStop.classList.remove("hidden");
+      singleEmpty.classList.add("hidden");
+
+      try {
+        if (currentMode === "compare") {
+          compareCtrl = new CompareController();
+          const sttCb = makeCallbacks(
+            $("sttLog"), $("sttBody"),
+            $("sttStatusDot"), $("sttStatusText"),
+            () => sttStreamingEl, (el) => { sttStreamingEl = el; }
+          );
+          const speechCb = makeCallbacks(
+            $("speechLog"), $("speechBody"),
+            $("speechStatusDot"), $("speechStatusText"),
+            () => speechStreamingEl, (el) => { speechStreamingEl = el; }
+          );
+          await compareCtrl.start(sttCb, speechCb);
+        } else {
+          const cb = makeCallbacks(
+            singleLog, singleBody,
+            singleDot, singleText,
+            () => streamingEl, (el) => { streamingEl = el; }
+          );
+          session = new MonitorSession(currentMode, cb);
+          await session.start();
+        }
+      } catch (err) {
+        console.error("Failed to start:", err);
+        alert("Failed to start. Check microphone permissions.");
+        resetUI();
+      }
+    });
+
+    btnStop.addEventListener("click", async () => {
+      if (session) { await session.stop(); session = null; }
+      if (compareCtrl) { await compareCtrl.stop(); compareCtrl = null; }
+      resetUI();
+    });
+
+    function resetUI() {
+      btnStart.classList.remove("hidden");
+      btnStop.classList.add("hidden");
+      setStatus(globalDot, globalText, "idle");
+      setStatus(singleDot, singleText, "idle");
+      streamingEl = null;
+      sttStreamingEl = null;
+      speechStreamingEl = null;
+    }
+  </script>
+</body>
+</html>
